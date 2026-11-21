@@ -123,6 +123,7 @@ if [ -n "${BUILD_PATH}" ] && [ -d "${BUILD_PATH}" ]; then
       fi
 
       stage_production_ssr_runtime "${RELEASE_ROOT}/.ssr"
+      node ./src/lib/search/build-page-text.js "${RELEASE_ROOT}/client" "${RELEASE_ROOT}/.ssr/search-pages.json"
     else
       if [[ "$SCOPE" != "full" ]]; then
         if [[ -d "./dist/client/${SCOPE}" ]]; then
