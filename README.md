@@ -24,7 +24,7 @@ deploy-orchestrator/
 
 #### **index.mjs**
 - HTTP server on `ORCHESTRATOR_PORT` (default 4011)
-- Routes: `GET /health`, `GET /status`, `POST /trigger`, `POST /restore` (requires `release_id`), `POST /rollback`, `GET /releases`, `GET /dev-tools/status`, `POST /dev-tools/*`
+- Routes: `GET /health`, `GET /status`, `POST /promote-staging`, `POST /trigger` (rejected), `POST /restore` (requires `release_id`), `POST /rollback`, `GET /releases`, `GET /dev-tools/status`, `POST /dev-tools/*`
 - Auth via Bearer token (`ASTRO_BUILD_TRIGGER_SECRET`) — all routes except `/health`
 - Builds the `buildJob` function: calls `deploy.sh`, enforces target-scoped archive contract, and deploys target-native artifacts only
 - Graceful shutdown on SIGTERM/SIGINT: stops accepting requests, waits for queue to drain
@@ -68,9 +68,9 @@ deploy-orchestrator/
 ### 1. Trigger (WordPress Plugin → Orchestrator)
 
 ```
-WordPress Save Hook
+Dashboard or CLI
        ↓
-POST /trigger {target, source, scope}
+POST /promote-staging {target}
        ↓
 Validate auth + target
        ↓
@@ -92,11 +92,11 @@ No persistence. Queue lost on restart.
 ### 3. Worker Processing
 
 ```
-buildJob(target, scope)
+buildJob(target, stagedCommit)
        ↓
 setRuntimeState(running) + markStarted(target)
        ↓
-runCommand('bash', [deploy.sh, target, scope])
+runCommand('bash', [deploy.sh, target])
        ↓
 exit 0: find new archive, cleanup old, updateStatus, runSmokeChecks
 exit ≠ 0: markFailed, throw
@@ -113,12 +113,12 @@ On SIGTERM/SIGINT: stops accepting new HTTP requests, waits for any running buil
 ### Trigger a Build
 
 ```bash
-curl -X POST http://localhost:4011/trigger \
+curl -X POST http://localhost:4011/promote-staging \
   -H "Authorization: Bearer $ASTRO_BUILD_TRIGGER_SECRET" \
   -H "Content-Type: application/json" \
-  -d '{"target":"production","source":"manual"}'
+  -d '{"target":"production"}'
 
-# Response: {"status":"queued","target":"production","source":"manual","scope":"full"}
+# Response includes the queued target and verified staging commit.
 # 409 if a job is already pending (queue full)
 ```
 
@@ -151,11 +151,10 @@ curl -X POST http://localhost:4011/restore \
 |----------|---------|-------|
 | `ORCHESTRATOR_PORT` | 4011 | HTTP server port |
 | `ASTRO_BUILD_TRIGGER_SECRET` | (required) | Bearer token for auth |
-| `ORCHESTRATOR_ALLOW_MANUAL_TRIGGER` | 1 | Allow `source=manual` to `/trigger` |
 | `DEV_HEALTH_URL` | (none) | Dev CMS URL probed by `GET /dev-tools/availability` |
 | `DEV_FRONTEND_HEALTH_URL` | (none) | Dev frontend URL probed by `GET /dev-tools/availability`; the WP Deployment page hides the Dev tab unless both respond |
 | `PRODUCTION_HOST` | (none) | Public URL for production HTTP smoke probe (required; production gate fails if unset) |
-| `PREVIEW_HOST` | (none) | Public URL for preview HTTP smoke probe (optional; skipped if unset) |
+| `PREVIEW_HOST` | (none) | Public URL for preview HTTP smoke probe (required; preview gate fails if unset) |
 | `ORCHESTRATOR_SMOKE_HTTP_TIMEOUT_MS` | 10000 | Timeout in ms for each HTTP smoke probe |
 | `PRODUCTION_BUILD_PATH` | (none) | Output path for production builds |
 | `PREVIEW_BUILD_PATH` | (none) | Output path for preview builds |

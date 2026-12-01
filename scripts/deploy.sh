@@ -12,17 +12,10 @@ cleanup_release_parent() {
 trap cleanup_release_parent EXIT
 
 TARGET="${1:-}"
-SCOPE="${2:-full}"
+SCOPE=full
 SOURCE_COMMIT_SHA="${SOURCE_COMMIT_SHA:-unknown}"
 SOURCE_COMMIT_SHORT_SHA="${SOURCE_COMMIT_SHA:0:7}"
 BUILD_CACHE_TTL_MS=0
-
-if [[ "$SCOPE" != "full" && "$SCOPE" != "events" ]]; then
-  if [[ ! "$SCOPE" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-    echo "Invalid scope: $SCOPE"
-    exit 1
-  fi
-fi
 
 case "$TARGET" in
   production)
@@ -39,13 +32,13 @@ case "$TARGET" in
     ;;
 esac
 
-echo "Deploying Astro in ${MODE} mode (scope=${SCOPE})... at ${BUILD_PATH}"
+echo "Deploying Astro in ${MODE} mode at ${BUILD_PATH}"
 
-stage_production_ssr_runtime() {
+stage_ssr_runtime() {
     local runtime_path="$1"
     local temp_runtime_path="${runtime_path}.staging"
 
-    echo "Refreshing production SSR runtime at ${runtime_path}..."
+    echo "Refreshing ${TARGET} SSR runtime at ${runtime_path}..."
     rm -rf "${temp_runtime_path}"
     mkdir -p "${temp_runtime_path}"
     cp ./package.json "${temp_runtime_path}/package.json"
@@ -85,64 +78,20 @@ if [ -n "${BUILD_PATH}" ] && [ -d "${BUILD_PATH}" ]; then
     export MODE
     export SCOPE
     export BUILD_CACHE_TTL_MS
-    if [[ "$TARGET" == "production" ]]; then
-      export BACKUP_TARGET="production"
-      export BACKUP_SOURCE_DIR="${BUILD_PATH}"
-      bash "${ORCHESTRATOR_SCRIPT_ROOT:-/orchestrator/scripts}/backup-build.sh"
-    fi
+    export BACKUP_TARGET="$TARGET"
+    export BACKUP_SOURCE_DIR="${BUILD_PATH}"
+    bash "${ORCHESTRATOR_SCRIPT_ROOT:-/orchestrator/scripts}/backup-build.sh"
     npm run build
 
-    RELEASE_PARENT="$(mktemp -d "${WORKDIR}/.release-output.XXXXXX")"
+    RELEASE_PARENT="$(mktemp -d "${ASTRO_BUILD_WORKDIR:-$PWD}/.release-output.XXXXXX")"
     RELEASE_ROOT="${RELEASE_PARENT}/$(basename "${BUILD_PATH}")"
     mkdir -p "${RELEASE_ROOT}"
 
-    if [[ "$SCOPE" != "full" && -d "${BUILD_PATH}" ]]; then
-      cp -R "${BUILD_PATH}/." "${RELEASE_ROOT}/"
-    fi
+    mkdir -p "${RELEASE_ROOT}/client"
+    cp -R ./dist/client/. "${RELEASE_ROOT}/client/"
 
-    if [[ "$TARGET" == "production" ]]; then
-      mkdir -p "${RELEASE_ROOT}/client"
-      if [[ "$SCOPE" != "full" ]]; then
-        if [[ -d "./dist/client/${SCOPE}" ]]; then
-          rm -rf "${RELEASE_ROOT}/client/${SCOPE}"
-          cp -R "./dist/client/${SCOPE}" "${RELEASE_ROOT}/client/${SCOPE}"
-          if [[ -d "./dist/client/_astro" ]]; then
-            rm -rf "${RELEASE_ROOT}/client/_astro"
-            cp -R "./dist/client/_astro" "${RELEASE_ROOT}/client/_astro"
-          fi
-        else
-          echo "Scoped output ./dist/client/${SCOPE} not found; falling back to full deploy."
-          find "${RELEASE_ROOT}" -mindepth 1 -maxdepth 1 ! -name '.ssr' -exec rm -rf {} +
-          mkdir -p "${RELEASE_ROOT}/client"
-          cp -R ./dist/client/. "${RELEASE_ROOT}/client/"
-        fi
-      else
-        find "${RELEASE_ROOT}" -mindepth 1 -maxdepth 1 ! -name '.ssr' -exec rm -rf {} +
-        mkdir -p "${RELEASE_ROOT}/client"
-        cp -R ./dist/client/. "${RELEASE_ROOT}/client/"
-      fi
-
-      stage_production_ssr_runtime "${RELEASE_ROOT}/.ssr"
-      node ./src/lib/search/build-page-text.js "${RELEASE_ROOT}/client" "${RELEASE_ROOT}/.ssr/search-pages.json"
-    else
-      if [[ "$SCOPE" != "full" ]]; then
-        if [[ -d "./dist/client/${SCOPE}" ]]; then
-          rm -rf "${RELEASE_ROOT}/client/${SCOPE}"
-          cp -R "./dist/client/${SCOPE}" "${RELEASE_ROOT}/client/${SCOPE}"
-          if [[ -d "./dist/client/_astro" ]]; then
-            rm -rf "${RELEASE_ROOT}/client/_astro"
-            cp -R "./dist/client/_astro" "${RELEASE_ROOT}/client/_astro"
-          fi
-        else
-          echo "Scoped output ./dist/client/${SCOPE} not found; falling back to full deploy."
-          find "${RELEASE_ROOT}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          cp -R ./dist/. "${RELEASE_ROOT}/"
-        fi
-      else
-        find "${RELEASE_ROOT}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-        cp -R ./dist/. "${RELEASE_ROOT}/"
-      fi
-    fi
+    stage_ssr_runtime "${RELEASE_ROOT}/.ssr"
+    node ./src/lib/search/build-page-text.js "${RELEASE_ROOT}/client" "${RELEASE_ROOT}/.ssr/search-pages.json"
 
     RELEASE_ID="$(date -u +%Y%m%d-%H%M%S)-${SOURCE_COMMIT_SHORT_SHA:-unknown}"
     ARCHIVE_DIR="${ASTRO_BUILD_STATIC_ARCHIVE_DIR:-${ASTRO_BUILD_ARCHIVE_DIR:-./build-archives}/static-backup}"

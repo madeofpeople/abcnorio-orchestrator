@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOST="${PRODUCTION_HOST:-}"
+HOST="${1:-}"
 
 if [[ -z "${HOST}" ]]; then
-    echo "Missing PRODUCTION_HOST for cache warm." >&2
+    echo "Missing host for cache warm." >&2
     exit 1
 fi
 
@@ -13,18 +13,18 @@ URLS=(
     "${HOST}/events/listing?date-filter=ongoing-and-upcoming&order=asc"
     "${HOST}/events/listing?date-filter=past&order=desc"
     "${HOST}/events/listing?date-filter=upcoming&order=desc"
-    "${HOST}/events/listing?date-filter=&event_type=&collective_association=punk-hardcore-collective&order=desc"
-    "${HOST}/events/listing?date-filter=&event_type=&collective_association=visual-arts-collective&order=desc"
-    "${HOST}/events/listing?date-filter=&event_type=&collective_association=zine-library-collective&order=desc"
-    "${HOST}/events/listing?date-filter=&event_type=&collective_association=darkroom-collective&order=desc"
-    "${HOST}/events/listing?date-filter=&event_type=&collective_association=silkscreen-printshop&order=desc"
-    "${HOST}/events/listing?date-filter=&event_type=&collective_association=computer-center&order=desc"
+    "${HOST}/events/listing?date-filter=&event-types=&collective-associations=punk-hardcore-collective&order=desc"
+    "${HOST}/events/listing?date-filter=&event-types=&collective-associations=visual-arts-collective&order=desc"
+    "${HOST}/events/listing?date-filter=&event-types=&collective-associations=zine-library-collective&order=desc"
+    "${HOST}/events/listing?date-filter=&event-types=&collective-associations=darkroom-collective&order=desc"
+    "${HOST}/events/listing?date-filter=&event-types=&collective-associations=silkscreen-printshop&order=desc"
+    "${HOST}/events/listing?date-filter=&event-types=&collective-associations=computer-center&order=desc"
     "${HOST}/search/api?q=show"
     "${HOST}/search/api?q=exhibit"
     "${HOST}/search/api?q=punk"
 )
 
-echo "Warming production cache: $HOST"
+echo "Warming release cache: $HOST"
 
 for url in "${URLS[@]}"; do
     status=$(curl -sf -o /dev/null -w "%{http_code}" \

@@ -24,7 +24,6 @@ import {
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT || 4011);
 const SECRET = process.env.ASTRO_BUILD_TRIGGER_SECRET || '';
-const ALLOW_MANUAL_TRIGGER = process.env.ORCHESTRATOR_ALLOW_MANUAL_TRIGGER !== '0';
 const STAGING_SUCCESS_RELEASES_TO_KEEP = Number(process.env.STAGING_SUCCESS_RELEASES_TO_KEEP || 2);
 const STAGING_FAILED_RELEASES_TO_KEEP = Number(process.env.STAGING_FAILED_RELEASES_TO_KEEP || 1);
 
@@ -51,7 +50,7 @@ const MEDIA_ARCHIVE_DIR = process.env.ASTRO_BUILD_MEDIA_ARCHIVE_DIR
   ? path.resolve(process.env.ASTRO_BUILD_MEDIA_ARCHIVE_DIR)
   : path.resolve(BASE_ARCHIVE_DIR, 'media');
 const STAGING_LAST_FAILED_FILE = '.last-failed-release';
-let productionWriteInProgress = false;
+let releaseWriteInProgress = false;
 
 function listMediaBackups(target) {
   if (!fs.existsSync(MEDIA_ARCHIVE_DIR)) {
@@ -115,8 +114,10 @@ const TARGETS = {
   preview: process.env.PREVIEW_BUILD_PATH || '',
 };
 
-const PRODUCTION_HOST = (process.env.PRODUCTION_HOST || '').replace(/\/$/, '');
-const PREVIEW_HOST = (process.env.PREVIEW_HOST || '').replace(/\/$/, '');
+const TARGET_HOSTS = {
+  production: (process.env.PRODUCTION_HOST || '').replace(/\/$/, ''),
+  preview: (process.env.PREVIEW_HOST || '').replace(/\/$/, ''),
+};
 const SMOKE_HTTP_TIMEOUT_MS = Number(process.env.ORCHESTRATOR_SMOKE_HTTP_TIMEOUT_MS || 10000);
 const MEDIA_SYNC_TARGETS = ['dev', 'staging', 'production'];
 
@@ -139,39 +140,6 @@ function assertRequiredPaths(pathsToCheck) {
   if (missing.length > 0) {
     console.error(`[startup] FATAL: missing required paths: ${missing.join(', ')}`);
     process.exit(1);
-  }
-}
-
-const PUSH_EXCLUDE = new Set(['node_modules', '.astro', 'dist', 'build-archives', '.git', '.env', 'abcnorio-webcomponents']);
-const BUILD_SYNC_EXCLUDE = new Set(['node_modules', '.astro', 'dist', 'build-archives', '.git', 'abcnorio-webcomponents']);
-
-async function prepareBuildWorkdir(src, dest) {
-  await fs.promises.mkdir(dest, { recursive: true });
-  await fs.promises.cp(src, dest, {
-    recursive: true,
-    force: true,
-    filter: (sourcePath) => !BUILD_SYNC_EXCLUDE.has(path.basename(sourcePath)),
-  });
-  await syncDelete(src, dest, BUILD_SYNC_EXCLUDE);
-}
-
-async function syncDelete(src, dest, excludes = PUSH_EXCLUDE) {
-  let destEntries;
-  try {
-    destEntries = await fs.promises.readdir(dest, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of destEntries) {
-    if (excludes.has(entry.name)) continue;
-    const destPath = path.join(dest, entry.name);
-    const srcPath = path.join(src, entry.name);
-    const srcExists = await fs.promises.access(srcPath).then(() => true).catch(() => false);
-    if (!srcExists) {
-      await fs.promises.rm(destPath, { recursive: true, force: true });
-    } else if (entry.isDirectory()) {
-      await syncDelete(srcPath, destPath);
-    }
   }
 }
 
@@ -561,11 +529,11 @@ async function syncStagingUploadsToStore() {
   if (exitCode !== 0) throw new Error(`uploads rsync failed with exit ${exitCode}`);
 }
 
-async function finishProductionDeploy() {
+async function warmReleaseCache(target) {
   const warmCacheScript = path.join(SCRIPT_ROOT, 'warm-cache.sh');
-  const warmCacheExitCode = await runCommand('bash', [warmCacheScript], process.env);
+  const warmCacheExitCode = await runCommand('bash', [warmCacheScript, TARGET_HOSTS[target]], process.env);
   if (warmCacheExitCode !== 0) {
-    console.warn(`[production] cache warm failed with exit ${warmCacheExitCode}`);
+    console.warn(`[${target}] cache warm failed with exit ${warmCacheExitCode}`);
   }
 }
 
@@ -642,9 +610,7 @@ async function deployReleaseArtifact(target, deployBuildPath, archivePath, sourc
     throw new Error(`smoke checks failed after deploy release_id=${releaseId}: ${failedNames}`);
   }
 
-  if (target === 'production') {
-    await finishProductionDeploy();
-  }
+  await warmReleaseCache(target);
 
   return {
     restoredPath,
@@ -909,14 +875,11 @@ async function runSmokeChecks(target, deployPath, scanForLeaks = false) {
   check('no_staging_upload_urls', 'required', uploadLeaks.length === 0,
     uploadLeaks.length === 0 ? 'no staging upload URLs in client/ or .ssr/server' : `staging upload URLs found: ${uploadLeaks.slice(0, 5).join('; ')}${uploadLeaks.length > 5 ? ` (+${uploadLeaks.length - 5} more)` : ''}`);
 
-  // Production-only: SSR runtime structure
-  if (target === 'production') {
-    const ssrServer = path.join(deployPath, '.ssr', 'server');
-    const ssrExists = fs.existsSync(ssrServer);
-    const ssrNonEmpty = ssrExists && fs.readdirSync(ssrServer).length > 0;
-    check('ssr_runtime_exists', 'required', ssrNonEmpty,
-      ssrNonEmpty ? '.ssr/server/ present' : ssrExists ? '.ssr/server/ empty' : '.ssr/server/ missing');
-  }
+  const ssrServer = path.join(deployPath, '.ssr', 'server');
+  const ssrExists = fs.existsSync(ssrServer);
+  const ssrNonEmpty = ssrExists && fs.readdirSync(ssrServer).length > 0;
+  check('ssr_runtime_exists', 'required', ssrNonEmpty,
+    ssrNonEmpty ? '.ssr/server/ present' : ssrExists ? '.ssr/server/ empty' : '.ssr/server/ missing');
 
   // HTTP probes
   async function probe(url) {
@@ -932,24 +895,13 @@ async function runSmokeChecks(target, deployPath, scanForLeaks = false) {
     }
   }
 
-  if (target === 'production') {
-    if (!PRODUCTION_HOST) {
-      check('http_home_200', 'required', false, 'PRODUCTION_HOST not set');
-    } else {
-      const r = await probe(`${PRODUCTION_HOST}/`);
-      check('http_home_200', 'required', r.ok,
-        r.ok ? `GET / → ${r.code}` : `GET / → ${r.code}${r.error ? ` (${r.error})` : ''}`);
-    }
-  }
-
-  if (target === 'preview') {
-    if (!PREVIEW_HOST) {
-      checks.push({ name: 'http_preview_home_200', severity: 'optional', status: 'skipped', message: 'PREVIEW_HOST not set' });
-    } else {
-      const r = await probe(`${PREVIEW_HOST}/`);
-      check('http_preview_home_200', 'optional', r.ok,
-        r.ok ? `GET / → ${r.code}` : `GET / → ${r.code}${r.error ? ` (${r.error})` : ''}`);
-    }
+  const targetHost = TARGET_HOSTS[target];
+  if (!targetHost) {
+    check('http_home_200', 'required', false, `${target.toUpperCase()}_HOST not set`);
+  } else {
+    const r = await probe(`${targetHost}/`);
+    check('http_home_200', 'required', r.ok,
+      r.ok ? `GET / → ${r.code}` : `GET / → ${r.code}${r.error ? ` (${r.error})` : ''}`);
   }
 
   const requiredFailed = checks.filter(c => c.severity === 'required' && c.status === 'failed').length;
@@ -961,19 +913,6 @@ async function runSmokeChecks(target, deployPath, scanForLeaks = false) {
     checks,
     durationMs: Date.now() - start,
   };
-}
-
-function normalizeScope(scope) {
-  const candidate = String(scope || 'full').trim().toLowerCase();
-  if (candidate === 'full') {
-    return 'full';
-  }
-
-  if (/^[a-z0-9][a-z0-9_-]*$/.test(candidate)) {
-    return candidate;
-  }
-
-  throw new Error(`invalid scope: ${scope}`);
 }
 
 function failBuildJob(target, startedAt, message, exitCode = 1) {
@@ -988,12 +927,12 @@ function failBuildJob(target, startedAt, message, exitCode = 1) {
   markFailed(target, message);
 }
 
-async function buildJob(target, scope, requestedCommitSha = '', promotionState = null) {
-  console.log(`[worker] starting job for target=${target} scope=${scope}`);
+async function buildJob(target, requestedCommitSha, promotionState) {
+  console.log(`[worker] starting job for target=${target}`);
 
   const deployBuildPath = TARGETS[target];
   const resolvedDeployPath = assertDeployPath(target, deployBuildPath);
-  const sourceCommitSha = await resolveGitRef(requestedCommitSha || 'HEAD');
+  const sourceCommitSha = await resolveGitRef(requestedCommitSha);
 
   const startedAt = Date.now();
   setRuntimeState({
@@ -1006,24 +945,18 @@ async function buildJob(target, scope, requestedCommitSha = '', promotionState =
   });
   markStarted(target);
 
-  if (requestedCommitSha) {
-    await clearDirectoryContents(WORKDIR);
-    await exportGitCommit(sourceCommitSha, WORKDIR, SOURCE_GIT_SUBDIR);
-  } else {
-    await prepareBuildWorkdir(SOURCE_ROOT, WORKDIR);
-  }
+  await clearDirectoryContents(WORKDIR);
+  await exportGitCommit(sourceCommitSha, WORKDIR, SOURCE_GIT_SUBDIR);
 
-  if (promotionState) {
-    try {
-      const lockedWebcomponentsSha = readWebcomponentsShaFromLock(path.join(WORKDIR, 'package-lock.json'));
-      if (lockedWebcomponentsSha !== promotionState.webcomponentsCommitSha) {
-        throw new Error(`production candidate lock pins webcomponents ${lockedWebcomponentsSha}, tested Staging pins ${promotionState.webcomponentsCommitSha}`);
-      }
-    } catch (error) {
-      const message = `production candidate does not match tested Staging inputs: ${error instanceof Error ? error.message : String(error)}`;
-      failBuildJob(target, startedAt, message);
-      throw new Error(message);
+  try {
+    const lockedWebcomponentsSha = readWebcomponentsShaFromLock(path.join(WORKDIR, 'package-lock.json'));
+    if (lockedWebcomponentsSha !== promotionState.webcomponentsCommitSha) {
+      throw new Error(`${target} candidate lock pins webcomponents ${lockedWebcomponentsSha}, tested Staging pins ${promotionState.webcomponentsCommitSha}`);
     }
+  } catch (error) {
+    const message = `${target} candidate does not match tested Staging inputs: ${error instanceof Error ? error.message : String(error)}`;
+    failBuildJob(target, startedAt, message);
+    throw new Error(message);
   }
 
   console.log(`[worker] ${target} executing ${DEPLOY_SCRIPT}`);
@@ -1033,14 +966,9 @@ async function buildJob(target, scope, requestedCommitSha = '', promotionState =
     ...process.env,
     MAX_ROLLBACK_SNAPSHOTS: String(retention.rollbackSnapshots),
     SOURCE_COMMIT_SHA: sourceCommitSha,
+    ASTRO_DESIGN_TOKENS_DIR: path.join(WORKDIR, 'node_modules/abcnorio-webcomponents/src/design-tokens'),
   };
-  if (promotionState) {
-    commandEnv.ASTRO_DESIGN_TOKENS_DIR = path.join(
-      WORKDIR,
-      'node_modules/abcnorio-webcomponents/src/design-tokens',
-    );
-  }
-  const exitCode = await runCommand('bash', [DEPLOY_SCRIPT, target, scope], commandEnv);
+  const exitCode = await runCommand('bash', [DEPLOY_SCRIPT, target], commandEnv);
   console.log(`[worker] ${target} script exited with code ${exitCode}`);
 
   if (exitCode !== 0) {
@@ -1050,21 +978,18 @@ async function buildJob(target, scope, requestedCommitSha = '', promotionState =
     throw new Error(message);
   }
 
-  if (promotionState) {
-    const installedWebcomponentsSha = assertInstalledWebcomponentsSha(WORKDIR);
-    if (installedWebcomponentsSha !== promotionState.webcomponentsCommitSha) {
-      const message = `production installed webcomponents ${installedWebcomponentsSha} differs from tested Staging ${promotionState.webcomponentsCommitSha}`;
-      failBuildJob(target, startedAt, message);
-      throw new Error(message);
-    }
+  const installedWebcomponentsSha = assertInstalledWebcomponentsSha(WORKDIR);
+  if (installedWebcomponentsSha !== promotionState.webcomponentsCommitSha) {
+    const message = `${target} installed webcomponents ${installedWebcomponentsSha} differs from tested Staging ${promotionState.webcomponentsCommitSha}`;
+    failBuildJob(target, startedAt, message);
+    throw new Error(message);
+  }
 
-    const livePluginVersion = await readStagingPluginVersion();
-    if (livePluginVersion !== promotionState.pluginVersion) {
-      const message = `staging plugin changed during production build (tested ${promotionState.pluginVersion}, live ${livePluginVersion}); production was not updated`;
-      failBuildJob(target, startedAt, message);
-      throw new Error(message);
-    }
-
+  const livePluginVersion = await readStagingPluginVersion();
+  if (livePluginVersion !== promotionState.pluginVersion) {
+    const message = `staging plugin changed during ${target} build (tested ${promotionState.pluginVersion}, live ${livePluginVersion}); ${target} was not updated`;
+    failBuildJob(target, startedAt, message);
+    throw new Error(message);
   }
 
   const archiveAfter = listArchivesForTarget(target);
@@ -1117,19 +1042,16 @@ async function buildJob(target, scope, requestedCommitSha = '', promotionState =
   console.log(`[worker] ${target} deployment completed successfully`);
 }
 
-function enqueueTarget(target, source = 'manual', scope = 'full', sourceCommitSha = '', promotionState = null) {
-  const normalizedScope = normalizeScope(scope);
-  const result = enqueue(target, source, normalizedScope, async (t, _s, sc) => {
+function enqueueTarget(target, sourceCommitSha, promotionState) {
+  const result = enqueue(target, 'staging-promotion', 'full', async (t) => {
     try {
-      await buildJob(t, sc, sourceCommitSha, promotionState);
+      await buildJob(t, sourceCommitSha, promotionState);
     } finally {
-      if (source === 'staging-promotion') {
-        productionWriteInProgress = false;
-      }
+      releaseWriteInProgress = false;
     }
   });
   if (result.accepted) {
-    console.log(`[enqueue] trigger accepted for ${target} (source=${source}, scope=${normalizedScope})`);
+    console.log(`[enqueue] staging promotion accepted for ${target}`);
     markRequested(target);
   }
   return result;
@@ -1138,8 +1060,10 @@ const app = new Hono();
 
 const TriggerBodySchema = z.object({
   target: z.string().trim().min(1),
-  source: z.string().trim().default('manual'),
-  scope: z.string().trim().default('full'),
+});
+
+const PromoteBodySchema = z.object({
+  target: z.enum(['production', 'preview']).default('production'),
 });
 
 const RestoreBodySchema = z.object({
@@ -1218,34 +1142,20 @@ app.post('/trigger', async (c) => {
   }
 
   const target = parsed.data.target;
-  const source = parsed.data.source;
-  let scope = 'full';
-  try {
-    scope = normalizeScope(parsed.data.scope);
-  } catch (error) {
-    return jsonError(c, 400, 'invalid_scope', error instanceof Error ? error.message : 'unknown scope error');
-  }
-
   if (!isKnownDeployTarget(target)) {
     return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: Object.keys(TARGETS) });
   }
-  if (target === 'production') {
-    return jsonError(c, 403, 'production_requires_staging_promotion', 'production builds must promote the commit currently deployed to healthy staging');
-  }
-  if (source === 'manual' && !ALLOW_MANUAL_TRIGGER) {
-    return jsonError(c, 403, 'manual_trigger_disabled', 'manual trigger is disabled');
-  }
-  const result = enqueueTarget(target, source, scope);
-  if (!result.accepted) {
-    return jsonError(c, 409, 'build_already_queued', 'build already queued');
-  }
-
-  return jsonOk(c, 202, { status: 'queued', target, source, scope });
+  return jsonError(c, 403, 'staging_promotion_required', 'release builds must promote the commit currently deployed to healthy staging');
 });
 
 app.post('/promote-staging', async (c) => {
-  if (productionWriteInProgress) {
-    return jsonError(c, 409, 'production_operation_running', 'a production deploy or restore is already running');
+  const parsed = await parseBody(c, PromoteBodySchema);
+  if (!parsed.ok) {
+    return parsed.response;
+  }
+  const target = parsed.data.target;
+  if (releaseWriteInProgress) {
+    return jsonError(c, 409, 'release_operation_running', 'a release deploy or restore is already running');
   }
 
   const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
@@ -1278,7 +1188,7 @@ app.post('/promote-staging', async (c) => {
   ];
   for (const [label, url] of healthChecks) {
     if (!url) {
-      return jsonError(c, 503, 'staging_health_url_missing', `staging ${label} health URL is required for production promotion`);
+      return jsonError(c, 503, 'staging_health_url_missing', `staging ${label} health URL is required for release promotion`);
     }
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
@@ -1290,6 +1200,7 @@ app.post('/promote-staging', async (c) => {
     }
   }
 
+  let lockAcquired = false;
   try {
     const resolvedSha = await resolveGitRef(sourceCommitSha);
     if (resolvedSha !== sourceCommitSha) {
@@ -1311,23 +1222,24 @@ app.post('/promote-staging', async (c) => {
       return jsonError(c, 409, 'staging_changed_during_promotion_check', 'staging changed while promotion was being validated; retry after staging is stable');
     }
 
-    if (productionWriteInProgress) {
-      return jsonError(c, 409, 'production_operation_running', 'a production deploy or restore is already running');
+    if (releaseWriteInProgress) {
+      return jsonError(c, 409, 'release_operation_running', 'a release deploy or restore is already running');
     }
-    productionWriteInProgress = true;
-    const result = enqueueTarget('production', 'staging-promotion', 'full', sourceCommitSha, {
+    releaseWriteInProgress = true;
+    lockAcquired = true;
+    const result = enqueueTarget(target, sourceCommitSha, {
       pluginVersion: recordedPluginVersion,
       webcomponentsCommitSha: stagedWebcomponentsSha,
     });
 
     if (!result.accepted) {
-      productionWriteInProgress = false;
+      releaseWriteInProgress = false;
       return jsonError(c, 409, 'build_already_queued', 'a build or promotion is already queued');
     }
 
     return jsonOk(c, 202, {
       status: 'queued',
-      target: 'production',
+      target,
       source: 'staging-promotion',
       source_commit_sha: sourceCommitSha,
       staging_release_id: stagingReleaseId,
@@ -1335,41 +1247,8 @@ app.post('/promote-staging', async (c) => {
       webcomponents_commit_sha: stagedWebcomponentsSha,
     });
   } catch (error) {
-    productionWriteInProgress = false;
+    if (lockAcquired) releaseWriteInProgress = false;
     return jsonError(c, 409, 'staging_commit_unavailable', error instanceof Error ? error.message : String(error));
-  }
-});
-
-app.post('/preview-staging', async (c) => {
-  if (!ALLOW_MANUAL_TRIGGER) {
-    return jsonError(c, 403, 'manual_trigger_disabled', 'manual trigger is disabled');
-  }
-  const staged = getTargetEnvStatus('staging').stagingDeployment;
-  if (!staged?.verifiedAt || !/^[a-f0-9]{40}$/i.test(staged.sourceCommitSha || '')
-    || !/^[a-f0-9]{40}$/i.test(staged.webcomponentsCommitSha || '') || !staged.pluginVersion) {
-    return jsonError(c, 409, 'staging_not_verified', 'deploy and verify staging before building its preview');
-  }
-  if (devToolsState.push.status === 'running') {
-    return jsonError(c, 409, 'staging_cutover_running', 'staging deployment is in progress');
-  }
-  try {
-    assertStagingInputs(STAGING_WORKDIR, staged);
-    if (await readStagingPluginVersion() !== staged.pluginVersion) {
-      return jsonError(c, 409, 'staging_plugin_version_changed', 'plugin changed; deploy staging again before previewing');
-    }
-    const latest = getTargetEnvStatus('staging').stagingDeployment;
-    if (latest?.releaseId !== staged.releaseId || latest?.verifiedAt !== staged.verifiedAt
-      || devToolsState.push.status === 'running') {
-      return jsonError(c, 409, 'staging_changed', 'staging changed during preview validation; retry');
-    }
-    const result = enqueueTarget('preview', 'staging-preview', 'full', staged.sourceCommitSha, {
-      pluginVersion: staged.pluginVersion,
-      webcomponentsCommitSha: staged.webcomponentsCommitSha,
-    });
-    if (!result.accepted) return jsonError(c, 409, 'build_already_queued', 'a build is already queued');
-    return jsonOk(c, 202, { status: 'queued', target: 'preview', source_commit_sha: staged.sourceCommitSha });
-  } catch (error) {
-    return jsonError(c, 409, 'staging_preview_failed', error instanceof Error ? error.message : String(error));
   }
 });
 
@@ -1441,11 +1320,11 @@ app.post('/restore', async (c) => {
   if (!releaseId) {
     return jsonError(c, 400, 'missing_release_id', 'release_id is required');
   }
-  if (target === 'production' && productionWriteInProgress) {
-    return jsonError(c, 409, 'production_operation_running', 'a production deploy or restore is already running');
+  if (releaseWriteInProgress) {
+    return jsonError(c, 409, 'release_operation_running', 'a release deploy or restore is already running');
   }
 
-  if (target === 'production') productionWriteInProgress = true;
+  releaseWriteInProgress = true;
   try {
     const archivePath = resolveArchiveForTargetByReleaseId(target, releaseId);
     const deployment = await deployArchiveForTarget(target, archivePath);
@@ -1459,7 +1338,7 @@ app.post('/restore', async (c) => {
   } catch (error) {
     return jsonError(c, 400, 'restore_failed', error instanceof Error ? error.message : 'unknown error');
   } finally {
-    if (target === 'production') productionWriteInProgress = false;
+    releaseWriteInProgress = false;
   }
 });
 
@@ -1474,11 +1353,11 @@ app.post('/rollback', async (c) => {
   if (!isKnownDeployTarget(target)) {
     return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: Object.keys(TARGETS) });
   }
-  if (target === 'production' && productionWriteInProgress) {
-    return jsonError(c, 409, 'production_operation_running', 'a production deploy or rollback is already running');
+  if (releaseWriteInProgress) {
+    return jsonError(c, 409, 'release_operation_running', 'a release deploy or rollback is already running');
   }
 
-  if (target === 'production') productionWriteInProgress = true;
+  releaseWriteInProgress = true;
   try {
     const selectedReleaseId = releaseId || resolveRollbackReleaseId(target);
     const archivePath = resolveArchiveForTargetByReleaseId(target, selectedReleaseId);
@@ -1492,7 +1371,7 @@ app.post('/rollback', async (c) => {
   } catch (error) {
     return jsonError(c, 400, 'rollback_failed', error instanceof Error ? error.message : 'unknown error');
   } finally {
-    if (target === 'production') productionWriteInProgress = false;
+    releaseWriteInProgress = false;
   }
 });
 
@@ -1591,8 +1470,8 @@ app.post('/dev-tools/media-backups/delete', async (c) => {
 });
 
 app.post('/dev-tools/push-to-staging', async (c) => {
-  if (productionWriteInProgress) {
-    return jsonError(c, 409, 'production_promotion_running', 'cannot change staging while production promotion is running');
+  if (releaseWriteInProgress) {
+    return jsonError(c, 409, 'release_promotion_running', 'cannot change staging while a release operation is running');
   }
 
   const op = DEV_OPS['/dev-tools/push-to-staging']();
@@ -1616,7 +1495,7 @@ app.post('/dev-tools/:op', async (c) => {
     return jsonError(c, 404, 'not_found', 'not found');
   }
 
-  if (opDef.writesProduction && productionWriteInProgress) {
+  if (opDef.writesProduction && releaseWriteInProgress) {
     return jsonError(c, 409, 'production_operation_running', 'a production deploy or restore is already running');
   }
   if (opDef.writesProduction && !uploads.production) {
@@ -1628,16 +1507,16 @@ app.post('/dev-tools/:op', async (c) => {
   if (opDef.requiresDb && (!db.dev.name || !db.staging.name)) {
     return jsonError(c, 500, 'db_env_missing', 'DB env vars not configured (DEV_DB_NAME / STAGING_DB_NAME)');
   }
-  if (opDef.writesProduction) productionWriteInProgress = true;
+  if (opDef.writesProduction) releaseWriteInProgress = true;
   const started = startDevOp(opDef.key, opDef.label, async () => {
     try {
       return await opDef.run();
     } finally {
-      if (opDef.writesProduction) productionWriteInProgress = false;
+      if (opDef.writesProduction) releaseWriteInProgress = false;
     }
   });
   if (!started) {
-    if (opDef.writesProduction) productionWriteInProgress = false;
+    if (opDef.writesProduction) releaseWriteInProgress = false;
     return jsonError(c, 409, 'already_in_progress', 'already in progress');
   }
   return jsonOk(c, 202, { status: 'running' });

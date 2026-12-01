@@ -42,6 +42,7 @@ async function createPromotionFixture({ leakHost = null, uploadsLeak = false, re
   const archiveRoot = path.join(root, 'archives');
   const staticArchiveDir = path.join(archiveRoot, 'static-backup');
   const productionPath = path.join(root, 'production-output');
+  const previewPath = path.join(root, 'preview-output');
   const scriptsRoot = path.join(root, 'scripts');
   const binRoot = path.join(root, 'bin');
   const stagingUploads = path.join(root, 'staging-uploads');
@@ -50,7 +51,7 @@ async function createPromotionFixture({ leakHost = null, uploadsLeak = false, re
   const statusFile = path.join(root, 'deployment-status.json');
   const extractRoot = path.join(root, 'extract', path.basename(productionPath));
 
-  for (const dir of [sourceRoot, gitRoot, workdir, stagingRoot, staticArchiveDir, productionPath, scriptsRoot, binRoot]) {
+  for (const dir of [sourceRoot, gitRoot, workdir, stagingRoot, staticArchiveDir, productionPath, previewPath, scriptsRoot, binRoot]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   for (const uploadsPath of [stagingUploads, devUploads, productionUploads]) {
@@ -112,18 +113,22 @@ async function createPromotionFixture({ leakHost = null, uploadsLeak = false, re
     'set -euo pipefail',
     'mkdir -p node_modules/abcnorio-webcomponents/src/design-tokens',
     'cp package-lock.json node_modules/.package-lock.json',
-    'archive="$ASTRO_BUILD_STATIC_ARCHIVE_DIR/abcnorio-astro-production-promotion-${SOURCE_COMMIT_SHA:0:7}.zip"',
+    'archive="$ASTRO_BUILD_STATIC_ARCHIVE_DIR/abcnorio-astro-${1}-promotion-${SOURCE_COMMIT_SHA:0:7}.zip"',
     "printf 'promotion fixture archive' > \"$archive\"",
     '',
   ].join('\n');
   fs.writeFileSync(path.join(scriptsRoot, 'deploy.sh'), deployScript, { mode: 0o755 });
-  fs.writeFileSync(path.join(scriptsRoot, 'warm-cache.sh'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(scriptsRoot, 'warm-cache.sh'), '#!/bin/bash\nprintf "%s" "$1" > "$TEST_WARM_LOG"\n', { mode: 0o755 });
 
   const unzipStub = `#!/bin/bash
 set -euo pipefail
 test "$1" = "-qq"
 test -f "$2"
-destination="$4/$(basename "$PRODUCTION_BUILD_PATH")"
+case "$2" in
+  *abcnorio-astro-preview-*) target="$PREVIEW_BUILD_PATH" ;;
+  *) target="$PRODUCTION_BUILD_PATH" ;;
+esac
+destination="$4/$(basename "$target")"
 mkdir -p "$destination"
 cp -R "$TEST_EXTRACT_ROOT/." "$destination/"
 `;
@@ -161,8 +166,9 @@ cp -R "$TEST_EXTRACT_ROOT/." "$destination/"
     ORCHESTRATOR_SCRIPT_ROOT: scriptsRoot,
     ORCHESTRATOR_PORT: String(orchestratorPort),
     PRODUCTION_BUILD_PATH: productionPath,
-    PREVIEW_BUILD_PATH: path.join(root, 'preview-output'),
+    PREVIEW_BUILD_PATH: previewPath,
     PRODUCTION_HOST: baseUrl,
+    PREVIEW_HOST: baseUrl,
     DOMAIN_WP_DEV: 'abcwpdev.example.test',
     DOMAIN_DEV: 'dev.example.test',
     DOMAIN_WP_STAGING: 'abcwpstaging.example.test',
@@ -175,6 +181,7 @@ cp -R "$TEST_EXTRACT_ROOT/." "$destination/"
     PROJECT_UID: String(process.getuid()),
     PROJECT_GID: String(gid),
     TEST_EXTRACT_ROOT: extractRoot,
+    TEST_WARM_LOG: path.join(root, 'warm-host'),
   };
 
   writeJson(statusFile, {
@@ -224,7 +231,7 @@ cp -R "$TEST_EXTRACT_ROOT/." "$destination/"
     }
     try {
       const response = await fetch(healthUrl);
-      if (response.ok) return { root, child, env, sourceCommitSha, statusFile, staticArchiveDir, productionPath, productionUploads, healthUrl, stop, stderr: () => stderr };
+      if (response.ok) return { root, child, env, sourceCommitSha, statusFile, staticArchiveDir, productionPath, previewPath, productionUploads, healthUrl, stop, stderr: () => stderr };
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -233,25 +240,45 @@ cp -R "$TEST_EXTRACT_ROOT/." "$destination/"
   throw new Error(`orchestrator did not become ready: ${stderr}`);
 }
 
-test('preview-staging queues the verified staged commit rather than working source', async (t) => {
+test('preview promotes the verified staged commit through the shared release path', async (t) => {
   const fixture = await createPromotionFixture();
   t.after(fixture.stop);
-  const response = await fetch(fixture.healthUrl.replace('/health', '/preview-staging'), {
+  const direct = await fetch(fixture.healthUrl.replace('/health', '/trigger'), {
     method: 'POST',
     headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify({ target: 'preview', scope: 'events' }),
+  });
+  assert.equal(direct.status, 403);
+  const response = await fetch(fixture.healthUrl.replace('/health', '/promote-staging'), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ target: 'preview' }),
   });
   assert.equal(response.status, 202, await response.clone().text());
   assert.equal((await response.json()).data.source_commit_sha, fixture.sourceCommitSha);
+  const statusUrl = fixture.healthUrl.replace('/health', '/status');
+  const deadline = Date.now() + 10000;
+  let runtime;
+  while (Date.now() < deadline) {
+    const status = await fetch(statusUrl, { headers: { authorization: `Bearer ${secret}` } });
+    runtime = (await status.json()).data;
+    if (runtime.status === 'done' || runtime.status === 'failed') break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(runtime?.status, 'done', `${runtime?.message || 'preview timed out'}\n${fixture.stderr()}`);
+  assert.equal(runtime.target, 'preview');
+  assert.equal(fs.readFileSync(path.join(fixture.previewPath, '.ssr/server/entry.mjs'), 'utf8'), 'new server');
+  assert.equal(fs.readFileSync(path.join(fixture.previewPath, 'client/index.html'), 'utf8'), 'new client');
+  assert.equal(fs.readFileSync(fixture.env.TEST_WARM_LOG, 'utf8'), fixture.env.PREVIEW_HOST);
 });
 
-test('preview-staging rejects a plugin changed since staging verification', async (t) => {
+test('preview rejects a plugin changed since staging verification', async (t) => {
   const fixture = await createPromotionFixture({ recordedPluginVersion: 'different-version' });
   t.after(fixture.stop);
-  const response = await fetch(fixture.healthUrl.replace('/health', '/preview-staging'), {
+  const response = await fetch(fixture.healthUrl.replace('/health', '/promote-staging'), {
     method: 'POST',
     headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify({ target: 'preview' }),
   });
   assert.equal(response.status, 409);
   assert.equal((await response.json()).error.code, 'staging_plugin_version_changed');
@@ -287,6 +314,7 @@ test('promote-staging completes a Production promotion from verified Staging', a
   assert.equal(fs.readFileSync(path.join(fixture.productionPath, '.ssr/.deploy-version'), 'utf8'), 'promotion-fixture');
   assert.equal(fs.existsSync(path.join(fixture.productionPath, 'client/old.html')), false);
   assert.equal(fs.existsSync(path.join(fixture.productionPath, '.ssr/server/old.mjs')), false);
+  assert.equal(fs.readFileSync(fixture.env.TEST_WARM_LOG, 'utf8'), fixture.env.PRODUCTION_HOST);
   const deploymentStatus = JSON.parse(fs.readFileSync(fixture.statusFile, 'utf8'));
   assert.equal(deploymentStatus.envs.production.lastStatus, 'done');
   assert.equal(deploymentStatus.envs.production.lastError, null);

@@ -115,7 +115,7 @@ export async function restoreArchiveToTarget(target, archivePath, deployBuildPat
     const entries = fs.readdirSync(resolvedDeployPath, { withFileTypes: true });
     for (const entry of entries) {
       const destinationPath = path.join(resolvedDeployPath, entry.name);
-      if (target === 'production' && entry.name === '.ssr' && entry.isDirectory()) {
+      if (entry.name === '.ssr' && entry.isDirectory()) {
         const ssrEntries = fs.readdirSync(destinationPath, { withFileTypes: true });
         for (const ssrEntry of ssrEntries) {
           fs.rmSync(path.join(destinationPath, ssrEntry.name), { recursive: true, force: true });
@@ -130,7 +130,7 @@ export async function restoreArchiveToTarget(target, archivePath, deployBuildPat
       const sourcePath = path.join(extractedRoot, entry.name);
       const destinationPath = path.join(resolvedDeployPath, entry.name);
 
-      if (target === 'production' && entry.name === '.ssr' && entry.isDirectory()) {
+      if (entry.name === '.ssr' && entry.isDirectory()) {
         fs.mkdirSync(destinationPath, { recursive: true });
 
         const ssrSourceEntries = fs.readdirSync(sourcePath, { withFileTypes: true });
