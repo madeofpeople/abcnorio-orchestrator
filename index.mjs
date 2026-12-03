@@ -529,14 +529,6 @@ async function syncStagingUploadsToStore() {
   if (exitCode !== 0) throw new Error(`uploads rsync failed with exit ${exitCode}`);
 }
 
-async function warmReleaseCache(target) {
-  const warmCacheScript = path.join(SCRIPT_ROOT, 'warm-cache.sh');
-  const warmCacheExitCode = await runCommand('bash', [warmCacheScript, TARGET_HOSTS[target]], process.env);
-  if (warmCacheExitCode !== 0) {
-    console.warn(`[${target}] cache warm failed with exit ${warmCacheExitCode}`);
-  }
-}
-
 function getTargetEnvStatus(target) {
   const status = loadStatus();
   const envStatus = status?.envs?.[target];
@@ -609,8 +601,6 @@ async function deployReleaseArtifact(target, deployBuildPath, archivePath, sourc
       .join(', ');
     throw new Error(`smoke checks failed after deploy release_id=${releaseId}: ${failedNames}`);
   }
-
-  await warmReleaseCache(target);
 
   return {
     restoredPath,

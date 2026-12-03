@@ -118,7 +118,6 @@ async function createPromotionFixture({ leakHost = null, uploadsLeak = false, re
     '',
   ].join('\n');
   fs.writeFileSync(path.join(scriptsRoot, 'deploy.sh'), deployScript, { mode: 0o755 });
-  fs.writeFileSync(path.join(scriptsRoot, 'warm-cache.sh'), '#!/bin/bash\nprintf "%s" "$1" > "$TEST_WARM_LOG"\n', { mode: 0o755 });
 
   const unzipStub = `#!/bin/bash
 set -euo pipefail
@@ -181,7 +180,6 @@ cp -R "$TEST_EXTRACT_ROOT/." "$destination/"
     PROJECT_UID: String(process.getuid()),
     PROJECT_GID: String(gid),
     TEST_EXTRACT_ROOT: extractRoot,
-    TEST_WARM_LOG: path.join(root, 'warm-host'),
   };
 
   writeJson(statusFile, {
@@ -269,7 +267,6 @@ test('preview promotes the verified staged commit through the shared release pat
   assert.equal(runtime.target, 'preview');
   assert.equal(fs.readFileSync(path.join(fixture.previewPath, '.ssr/server/entry.mjs'), 'utf8'), 'new server');
   assert.equal(fs.readFileSync(path.join(fixture.previewPath, 'client/index.html'), 'utf8'), 'new client');
-  assert.equal(fs.readFileSync(fixture.env.TEST_WARM_LOG, 'utf8'), fixture.env.PREVIEW_HOST);
 });
 
 test('preview rejects a plugin changed since staging verification', async (t) => {
@@ -314,7 +311,6 @@ test('promote-staging completes a Production promotion from verified Staging', a
   assert.equal(fs.readFileSync(path.join(fixture.productionPath, '.ssr/.deploy-version'), 'utf8'), 'promotion-fixture');
   assert.equal(fs.existsSync(path.join(fixture.productionPath, 'client/old.html')), false);
   assert.equal(fs.existsSync(path.join(fixture.productionPath, '.ssr/server/old.mjs')), false);
-  assert.equal(fs.readFileSync(fixture.env.TEST_WARM_LOG, 'utf8'), fixture.env.PRODUCTION_HOST);
   const deploymentStatus = JSON.parse(fs.readFileSync(fixture.statusFile, 'utf8'));
   assert.equal(deploymentStatus.envs.production.lastStatus, 'done');
   assert.equal(deploymentStatus.envs.production.lastError, null);
