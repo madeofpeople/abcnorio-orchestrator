@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process';
 
 export const uploads = {
   staging: process.env.STAGING_UPLOADS_DIR || '/staging-uploads',
-  dev: process.env.DEV_UPLOADS_DIR || '/dev-uploads',
   production: process.env.PRODUCTION_UPLOADS_PATH || '',
 };
 
@@ -58,7 +57,6 @@ export function assertUploadsContract() {
     throw new Error(`[startup] FATAL: process is missing required supplemental GID ${SHARED_GID}`);
   }
 
-  assertUploadsPathContract('dev', uploads.dev);
   assertUploadsPathContract('staging', uploads.staging);
 }
 
@@ -69,28 +67,15 @@ export const db = {
     user: process.env.STAGING_DB_USER || '',
     password: process.env.STAGING_DB_PASSWORD || '',
     prefix: process.env.DB_PREFIX,
-  },
-  dev: {
-    host: process.env.DEV_DB_HOST || 'mariadb',
-    name: process.env.DEV_DB_NAME || '',
-    user: process.env.DEV_DB_USER || '',
-    password: process.env.DEV_DB_PASSWORD || '',
-    prefix: process.env.DB_PREFIX,
-  },
+  }
 };
 
 const idleDevToolState = () => ({ status: 'idle', started: null, finished: null, message: null });
 
 export const devToolsState = {
   push: idleDevToolState(),
-  copyMediaFromStagingToDev: idleDevToolState(),
-  pullFromStagingToDev: idleDevToolState(),
-  copyMediaToStagingFromDev: idleDevToolState(),
-  pullDBFromDevToStaging: idleDevToolState(),
-  backupMediaDev: idleDevToolState(),
   backupMediaStaging: idleDevToolState(),
   syncRegeneratedThumbnailsToProduction: idleDevToolState(),
-  backupDatabaseDev: idleDevToolState(),
   backupDatabaseStaging: idleDevToolState(),
 };
 
@@ -263,7 +248,7 @@ export function createMediaBackupArchive(sourceDir, target) {
 }
 
 function databaseBackupPrefix(target) {
-  if (target !== 'dev' && target !== 'staging') {
+  if (target !== 'staging') {
     throw new Error(`invalid database backup target: ${target}`);
   }
 

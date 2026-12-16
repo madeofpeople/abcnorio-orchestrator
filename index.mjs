@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { z } from 'zod';
 import { enqueue, getQueueStatus } from './queue.mjs';
-import { devToolsState, startDevOp, readRetention, copyMediaFiles, syncGeneratedImageDerivatives, createMediaBackupArchive, createDatabaseBackupArchive, listDatabaseBackups, resolveDatabaseBackupArchive, copyDatabasePreservingOptions, normalizeUrls, uploads, db, assertUploadsContract } from './dev-tools.mjs';
+import { readRetention, uploads } from './dev-tools.mjs';
 import {
   listArchivesForTarget,
   runCommand,
@@ -30,7 +30,6 @@ const STAGING_FAILED_RELEASES_TO_KEEP = Number(process.env.STAGING_FAILED_RELEAS
 const SOURCE_ROOT = process.env.ASTRO_SITE_ROOT || '/astro-site';
 const SOURCE_GIT_ROOT = process.env.ASTRO_SITE_GIT_ROOT || SOURCE_ROOT;
 const SOURCE_GIT_SUBDIR = (process.env.ASTRO_SITE_GIT_SUBDIR || '').replace(/^\/+|\/+$/g, '');
-const DEV_HEALTH_URLS = [process.env.DEV_HEALTH_URL, process.env.DEV_FRONTEND_HEALTH_URL].map((u) => String(u || '').trim());
 const STAGING_HEALTH_URL = String(process.env.STAGING_HEALTH_URL || '').trim();
 const STAGING_FRONTEND_HEALTH_URL = String(process.env.STAGING_FRONTEND_HEALTH_URL || '').trim();
 const STAGING_PLUGIN_VERSION_URL = String(process.env.STAGING_PLUGIN_VERSION_URL || '').trim();
@@ -617,179 +616,13 @@ function isKnownMediaTarget(target) {
   return MEDIA_SYNC_TARGETS.includes(target);
 }
 
-const DEV_OPS = {
-  '/dev-tools/copy-media-to-staging': {
-    key: 'copyMediaToStagingFromDev',
-    label: 'copy-media-to-staging',
-    run: () => copyMediaFiles(uploads.dev, uploads.staging).then(() => 'Media copied to staging.'),
-  },
-  '/dev-tools/copy-media-to-dev': {
-    key: 'copyMediaFromStagingToDev',
-    label: 'copy-media-to-dev',
-    run: () => copyMediaFiles(uploads.staging, uploads.dev).then(() => 'Media copied to dev.'),
-  },
-  '/dev-tools/backup-media-dev': {
-    key: 'backupMediaDev',
-    label: 'backup-media-dev',
-    run: () => createMediaBackupArchive(uploads.dev, 'dev').then((name) => `Dev media backup created: ${name}`),
-  },
-  '/dev-tools/backup-media-staging': {
-    key: 'backupMediaStaging',
-    label: 'backup-media-staging',
-    run: () => createMediaBackupArchive(uploads.staging, 'staging').then((name) => `Staging media backup created: ${name}`),
-  },
-  '/dev-tools/sync-regenerated-thumbnails-to-production': {
-    key: 'syncRegeneratedThumbnailsToProduction',
-    label: 'sync-regenerated-thumbnails-to-production',
-    writesProduction: true,
-    run: async () => {
-      const backupName = await createMediaBackupArchive(uploads.production, 'production');
-      const { copiedFiles, copiedBytes } = await syncGeneratedImageDerivatives(uploads.staging, uploads.production);
-      return `Production uploads backed up to ${backupName}; copied ${copiedFiles} regenerated image derivatives (${copiedBytes} bytes) from staging.`;
-    },
-  },
-  '/dev-tools/backup-database-dev': {
-    key: 'backupDatabaseDev',
-    label: 'backup-database-dev',
-    requiresDb: true,
-    run: () => createDatabaseBackupArchive(db.dev, 'dev').then((name) => `Dev database backup created: ${name}`),
-  },
-  '/dev-tools/backup-database-staging': {
-    key: 'backupDatabaseStaging',
-    label: 'backup-database-staging',
-    requiresDb: true,
-    run: () => createDatabaseBackupArchive(db.staging, 'staging').then((name) => `Staging database backup created: ${name}`),
-  },
-  '/dev-tools/pull-from-dev': {
-    key: 'pullDBFromDevToStaging',
-    label: 'pull-from-dev',
-    requiresDb: true,
-    run: async () => {
-      await copyMediaFiles(uploads.dev, uploads.staging);
-      await copyDatabasePreservingOptions(db.dev, db.staging);
-      const rewritten = await normalizeUrls(STAGING_HEALTH_URL, SECRET, 'staging');
-      return `Dev data pulled to staging. ${rewritten} rows.`;
-    },
-    '/dev-tools/pull-from-dev-database-only': {
-      key: 'pullDBFromDevToStaging',
-      label: 'copy-database-dev-to-staging',
-      requiresDb: true,
-      run: async () => {
-        await copyDatabasePreservingOptions(db.dev, db.staging);
-        const rewritten = await normalizeUrls(STAGING_HEALTH_URL, SECRET, 'staging');
-        return `Dev database copied to staging; uploads unchanged. ${rewritten} rows.`;
-      },
-    },
-    '/dev-tools/pull-from-staging-database-only': {
-      key: 'pullFromStagingToDev',
-      label: 'copy-database-staging-to-dev',
-      requiresDb: true,
-      run: async () => {
-        await copyDatabasePreservingOptions(db.staging, db.dev);
-        const rewritten = await normalizeUrls(DEV_HEALTH_URLS[0], SECRET, 'dev');
-        return `Staging database copied to dev; uploads unchanged. ${rewritten} rows.`;
-      },
-    },
-  },
-  '/dev-tools/pull-from-staging': {
-    key: 'pullFromStagingToDev',
-    label: 'pull-from-staging',
-    requiresDb: true,
-    run: async () => {
-      await copyMediaFiles(uploads.staging, uploads.dev);
-      await copyDatabasePreservingOptions(db.staging, db.dev);
-      const rewritten = await normalizeUrls(DEV_HEALTH_URLS[0], SECRET, 'dev');
-      return `Staging data pulled to dev. ${rewritten} rows.`;
-    },
-  },
-  '/dev-tools/push-to-staging': () => ({
-    key: 'push',
-    label: 'push-to-staging',
-    requiresStaging: true,
-    run: async () => {
-      const sentinelPath = path.join(STAGING_WORKDIR, '.push-in-progress');
-      const stagingSourceRef = 'staging';
-      let sourceReleaseId = '';
-      let stagingPluginVersion = '';
-
-      fs.writeFileSync(sentinelPath, '');
-      try {
-        console.log(`[push-to-staging] resolving ${stagingSourceRef} branch head`);
-        const commitSha = await resolveGitRef(stagingSourceRef);
-        stagingPluginVersion = await readStagingPluginVersion();
-        const deployDate = new Date().toISOString().slice(0, 10);
-        sourceReleaseId = `staging-release-${deployDate}-${commitSha.slice(0, 7)}`;
-        console.log(`[push-to-staging] selected ${stagingSourceRef} → ${commitSha} (${sourceReleaseId})`);
-
-        const releaseDir = path.join(STAGING_RELEASES_ROOT, sourceReleaseId);
-        await clearDirectoryContents(releaseDir);
-        console.log(`[push-to-staging] exporting commit ${commitSha} to release ${releaseDir}`);
-        await exportGitCommit(commitSha, releaseDir, SOURCE_GIT_SUBDIR);
-
-        await assertStagingTreeContract(releaseDir);
-        const webcomponentsCommitSha = assertStagingWebcomponentsContract(releaseDir);
-
-        await fs.promises.rm(path.join(releaseDir, 'node_modules'), { recursive: true, force: true });
-        await npmInstallDeterministic(releaseDir);
-        await assertNodeModuleResolvable(releaseDir, 'astro');
-        const installedWebcomponentsSha = assertInstalledWebcomponentsSha(releaseDir);
-        if (installedWebcomponentsSha !== webcomponentsCommitSha) {
-          throw new Error(`installed webcomponents SHA ${installedWebcomponentsSha} does not match package-lock SHA ${webcomponentsCommitSha}`);
-        }
-        fs.writeFileSync(path.join(releaseDir, '.staging-provenance.json'), `${JSON.stringify({
-          sourceCommitSha: commitSha,
-        })}\n`);
-
-        // Cut over active staging tree from prepared release. The release dir is
-        // the canonical deterministic install and has already been validated, so
-        // we avoid the extra post-copy install unless the runtime contract later
-        // proves the live tree still requires it.
-        await clearDirectoryContentsExcept(STAGING_WORKDIR, ['releases', '.push-in-progress']);
-        await copyDirectoryContents(releaseDir, STAGING_WORKDIR);
-        await assertStagingTreeContract(STAGING_WORKDIR);
-        await assertNodeModuleResolvable(STAGING_WORKDIR, 'astro');
-        const activeWebcomponentsSha = assertInstalledWebcomponentsSha(STAGING_WORKDIR);
-        if (activeWebcomponentsSha !== webcomponentsCommitSha) {
-          throw new Error(`active staging workdir webcomponents SHA ${activeWebcomponentsSha} does not match candidate SHA ${webcomponentsCommitSha}`);
-        }
-        const livePluginVersion = await readStagingPluginVersion();
-        if (livePluginVersion !== stagingPluginVersion) {
-          throw new Error(`staging plugin changed during cutover (before ${stagingPluginVersion}, after ${livePluginVersion})`);
-        }
-        recordStagingDeployment(commitSha, webcomponentsCommitSha, sourceReleaseId, stagingPluginVersion);
-
-        await pruneStagingReleaseDirs(STAGING_RELEASES_ROOT, sourceReleaseId);
-        await fs.promises.rm(path.join(STAGING_RELEASES_ROOT, STAGING_LAST_FAILED_FILE), { force: true });
-
-        return `Staging release ${sourceReleaseId} prepared for commit ${commitSha} with webcomponents ${webcomponentsCommitSha} and plugin ${stagingPluginVersion}.`;
-      } catch (error) {
-        try {
-          if (sourceReleaseId) {
-            await fs.promises.mkdir(STAGING_RELEASES_ROOT, { recursive: true });
-            await fs.promises.writeFile(path.join(STAGING_RELEASES_ROOT, STAGING_LAST_FAILED_FILE), `${sourceReleaseId}\n`, 'utf8');
-          }
-        } catch (markerError) {
-          console.warn(`[push-to-staging] failed to persist last-failed marker: ${markerError instanceof Error ? markerError.message : String(markerError)}`);
-        }
-        throw error;
-      } finally {
-        try {
-          fs.unlinkSync(sentinelPath);
-        } catch (unlinkError) {
-          console.warn(`[push-to-staging] failed to remove in-progress sentinel: ${unlinkError instanceof Error ? unlinkError.message : String(unlinkError)}`);
-        }
-      }
-    },
-  }),
-};
-
 if (!SECRET) {
   console.error('[startup] FATAL: ASTRO_BUILD_TRIGGER_SECRET is not set — refusing to start');
   process.exit(1);
 }
 
 function isKnownDatabaseBackupTarget(target) {
-  return target === 'dev' || target === 'staging';
+  return target === 'staging';
 }
 
 if (!Object.values(TARGETS).some(Boolean)) {
@@ -797,7 +630,7 @@ if (!Object.values(TARGETS).some(Boolean)) {
   process.exit(1);
 }
 
-const { DOMAIN_WP_DEV, DOMAIN_DEV, DOMAIN_WP_STAGING } = process.env;
+const { DOMAIN_WP_STAGING } = process.env;
 // Hosts of other environments must not appear in public output.
 const OTHER_ENV_HOSTS = [DOMAIN_WP_DEV, DOMAIN_DEV].filter(Boolean);
 const LEAK_FILE_EXT = new Set(['.html', '.js', '.mjs', '.json', '.css', '.xml', '.txt']);
@@ -1168,9 +1001,7 @@ app.post('/promote-staging', async (c) => {
   if (!verifiedAt) {
     return jsonError(c, 409, 'staging_not_verified', 'staging candidate has not been activated and verified');
   }
-  if (devToolsState.push.status === 'running') {
-    return jsonError(c, 409, 'staging_cutover_running', 'staging deployment is in progress');
-  }
+  
 
   const healthChecks = [
     ['CMS', STAGING_HEALTH_URL],
@@ -1207,8 +1038,7 @@ app.post('/promote-staging', async (c) => {
     if (latestStagingDeployment?.sourceCommitSha !== sourceCommitSha
       || latestStagingDeployment?.webcomponentsCommitSha !== stagedWebcomponentsSha
       || latestStagingDeployment?.pluginVersion !== recordedPluginVersion
-      || latestStagingDeployment?.verifiedAt !== verifiedAt
-      || devToolsState.push.status === 'running') {
+      || latestStagingDeployment?.verifiedAt !== verifiedAt) {
       return jsonError(c, 409, 'staging_changed_during_promotion_check', 'staging changed while promotion was being validated; retry after staging is stable');
     }
 
@@ -1242,10 +1072,7 @@ app.post('/promote-staging', async (c) => {
   }
 });
 
-app.post('/dev-tools/verify-staging', async (c) => {
-  if (devToolsState.push.status === 'running') {
-    return jsonError(c, 409, 'staging_cutover_running', 'cannot verify staging while cutover is running');
-  }
+app.post('/verify-staging', async (c) => {
 
   const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
   const sourceCommitSha = String(stagingDeployment?.sourceCommitSha || '').trim();
@@ -1275,8 +1102,7 @@ app.post('/dev-tools/verify-staging', async (c) => {
     }
 
     const latestStagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
-    if (devToolsState.push.status === 'running'
-      || latestStagingDeployment?.sourceCommitSha !== sourceCommitSha
+    if (latestStagingDeployment?.sourceCommitSha !== sourceCommitSha
       || latestStagingDeployment?.webcomponentsCommitSha !== webcomponentsCommitSha
       || latestStagingDeployment?.releaseId !== releaseId
       || latestStagingDeployment?.pluginVersion !== pluginVersion) {
@@ -1377,139 +1203,6 @@ app.get('/releases', (c) => {
     latest_release_id: envStatus.latestReleaseId || null,
     releases: Array.isArray(envStatus.releases) ? envStatus.releases : [],
   });
-});
-
-app.get('/dev-tools/status', (c) => jsonOk(c, 200, devToolsState));
-
-app.get('/dev-tools/availability', async (c) => {
-  const [cms, frontend] = await Promise.all(DEV_HEALTH_URLS.map(async (url) => {
-    if (!url) {
-      return false;
-    }
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
-      return response.ok;
-    } catch {
-      return false;
-    }
-  }));
-  return jsonOk(c, 200, { available: cms && frontend, cms, frontend });
-});
-
-app.get('/dev-tools/media-backups', (c) => {
-  const target = String(c.req.query('target') || '').trim();
-  if (!isKnownMediaTarget(target)) {
-    return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: MEDIA_SYNC_TARGETS });
-  }
-  return jsonOk(c, 200, {
-    target,
-    backups: listMediaBackups(target),
-  });
-});
-
-app.get('/dev-tools/database-backups', (c) => {
-  const target = String(c.req.query('target') || '').trim();
-  if (!isKnownDatabaseBackupTarget(target)) {
-    return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: MEDIA_SYNC_TARGETS });
-  }
-
-  return jsonOk(c, 200, { target, backups: listDatabaseBackups(target) });
-});
-
-app.post('/dev-tools/database-backups/delete', async (c) => {
-  let parsed;
-  try {
-    parsed = await c.req.json();
-  } catch {
-    return jsonError(c, 400, 'invalid_json', 'invalid json');
-  }
-
-  const target = String(parsed?.target || '').trim();
-  const file = String(parsed?.file || '').trim();
-  if (!isKnownDatabaseBackupTarget(target)) {
-    return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: MEDIA_SYNC_TARGETS });
-  }
-  try {
-    const archivePath = resolveDatabaseBackupArchive(file, target);
-    fs.unlinkSync(archivePath);
-    return jsonOk(c, 200, { status: 'deleted', target, file });
-  } catch (error) {
-    return jsonError(c, 404, 'delete_failed', error instanceof Error ? error.message : 'unknown error');
-  }
-});
-
-app.post('/dev-tools/media-backups/delete', async (c) => {
-  const parsed = await parseBody(c, MediaDeleteBodySchema);
-  if (!parsed.ok) {
-    return parsed.response;
-  }
-
-  const target = parsed.data.target;
-  const file = parsed.data.file;
-  if (!isKnownMediaTarget(target)) {
-    return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: MEDIA_SYNC_TARGETS });
-  }
-
-  try {
-    const archivePath = resolveMediaBackupArchive(target, file);
-    fs.unlinkSync(archivePath);
-    return jsonOk(c, 200, { status: 'deleted', target, file });
-  } catch (error) {
-    return jsonError(c, 404, 'delete_failed', error instanceof Error ? error.message : 'unknown error');
-  }
-});
-
-app.post('/dev-tools/push-to-staging', async (c) => {
-  if (releaseWriteInProgress) {
-    return jsonError(c, 409, 'release_promotion_running', 'cannot change staging while a release operation is running');
-  }
-
-  const op = DEV_OPS['/dev-tools/push-to-staging']();
-  if (op.requiresStaging && !STAGING_WORKDIR) {
-    return jsonError(c, 500, 'staging_root_missing', 'ASTRO_STAGING_SITE_ROOT is not configured');
-  }
-  if (op.requiresDb && (!db.dev.name || !db.staging.name)) {
-    return jsonError(c, 500, 'db_env_missing', 'DB env vars not configured (DEV_DB_NAME / STAGING_DB_NAME)');
-  }
-  const started = startDevOp(op.key, op.label, op.run);
-  if (!started) {
-    return jsonError(c, 409, 'already_in_progress', 'already in progress');
-  }
-  return jsonOk(c, 202, { status: 'running' });
-});
-
-app.post('/dev-tools/:op', async (c) => {
-  const opPath = `/dev-tools/${c.req.param('op')}`;
-  const opDef = DEV_OPS[opPath];
-  if (!opDef || typeof opDef === 'function') {
-    return jsonError(c, 404, 'not_found', 'not found');
-  }
-
-  if (opDef.writesProduction && releaseWriteInProgress) {
-    return jsonError(c, 409, 'production_operation_running', 'a production deploy or restore is already running');
-  }
-  if (opDef.writesProduction && !uploads.production) {
-    return jsonError(c, 500, 'production_uploads_path_missing', 'PRODUCTION_UPLOADS_PATH is not configured');
-  }
-  if (opDef.requiresStaging && !STAGING_WORKDIR) {
-    return jsonError(c, 500, 'staging_root_missing', 'ASTRO_STAGING_SITE_ROOT is not configured');
-  }
-  if (opDef.requiresDb && (!db.dev.name || !db.staging.name)) {
-    return jsonError(c, 500, 'db_env_missing', 'DB env vars not configured (DEV_DB_NAME / STAGING_DB_NAME)');
-  }
-  if (opDef.writesProduction) releaseWriteInProgress = true;
-  const started = startDevOp(opDef.key, opDef.label, async () => {
-    try {
-      return await opDef.run();
-    } finally {
-      if (opDef.writesProduction) releaseWriteInProgress = false;
-    }
-  });
-  if (!started) {
-    if (opDef.writesProduction) releaseWriteInProgress = false;
-    return jsonError(c, 409, 'already_in_progress', 'already in progress');
-  }
-  return jsonOk(c, 202, { status: 'running' });
 });
 
 app.all('*', (c) => jsonError(c, 404, 'not_found', 'not found'));

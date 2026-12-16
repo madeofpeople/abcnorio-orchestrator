@@ -9,7 +9,7 @@ const ARCHIVE_DIR = process.env.ASTRO_BUILD_ARCHIVE_DIR
 const STATUS_FILE = process.env.ASTRO_DEPLOYMENT_STATUS_FILE
   ? path.resolve(process.env.ASTRO_DEPLOYMENT_STATUS_FILE)
   : path.resolve(ARCHIVE_DIR, 'deployment-status.json');
-const ENV_KEYS = ['dev', 'staging', 'production', 'preview'];
+const ENV_KEYS = ['staging', 'production', 'preview'];
 const WEBCOMPONENTS_LOCK_KEY = 'node_modules/abcnorio-webcomponents';
 const WEBCOMPONENTS_GIT_PREFIX = 'git+ssh://git@github.com/madeofpeople/abcnorio-webcomponents.git#';
 
