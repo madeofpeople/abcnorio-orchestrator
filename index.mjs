@@ -632,8 +632,7 @@ if (!Object.values(TARGETS).some(Boolean)) {
 
 const { DOMAIN_WP_STAGING } = process.env;
 // Hosts of other environments must not appear in public output.
-const OTHER_ENV_HOSTS = [DOMAIN_WP_DEV, DOMAIN_DEV].filter(Boolean);
-const LEAK_FILE_EXT = new Set(['.html', '.js', '.mjs', '.json', '.css', '.xml', '.txt']);
+docker compose -f compose.yml restart deploy-orchestratorconst LEAK_FILE_EXT = new Set(['.html', '.js', '.mjs', '.json', '.css', '.xml', '.txt']);
 
 // Returns "file: match" for each text file under root that matches the pattern
 function scanFilesForPattern(root, pattern) {
@@ -956,6 +955,148 @@ app.use('*', async (c, next) => {
   await next();
 });
 
+---
+// Add after line 957 (the * auth middleware block ends)
+app.post('/dev-tools/push-to-staging', async (c) => {
+  const parsed = await parseBody(c, TriggerBodySchema);
+  if (!parsed.ok) return parsed.response;
+  const target = parsed.data.target;
+  if (!isKnownDeployTarget(target)) {
+    return jsonError(c, 400, 'invalid_target', 'invalid target', { valid: Object.keys(TARGETS) });
+  }
+  // Initiate staging push - similar to /trigger but for staging
+  const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
+  if (!stagingDeployment || !stagingDeployment.sourceCommitSha) {
+    return jsonError(c, 409, 'staging_not_ready', 'staging deployment not ready');
+  }
+  // Mark that a push is in progress to prevent concurrent pushes
+  const wasRunning = releaseWriteInProgress;
+  releaseWriteInProgress = true;
+  try {
+    // Initiate the push by enqueueing a target
+    const result = enqueueTarget(target, stagingDeployment.sourceCommitSha, {
+      pluginVersion: stagingDeployment.pluginVersion,
+      webcomponentsCommitSha: stagingDeployment.webcomponentsCommitSha,
+    });
+    if (!result.accepted) {
+      releaseWriteInProgress = false;
+      return jsonError(c, 409, 'build_already_queued', 'a build or promotion is already queued');
+    }
+    return jsonOk(c, 202, {
+      status: 'queued',
+      target,
+      source: 'staging-push',
+      source_commit_sha: stagingDeployment.sourceCommitSha,
+      staging_release_id: stagingDeployment.releaseId,
+      staging_plugin_version: stagingDeployment.pluginVersion,
+      webcomponents_commit_sha: stagingDeployment.webcomponentsCommitSha,
+    });
+  } catch (error) {
+    releaseWriteInProgress = false;
+    return jsonError(c, 409, 'staging_push_failed', error instanceof Error ? error.message : String(error));
+  }
+});
+
+app.post('/dev-tools/status', async (c) => jsonOk(c, 200, getRuntimeState()));
+
+app.post('/dev-tools/verify-staging', async (c) => {
+  const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
+  const sourceCommitSha = String(stagingDeployment?.sourceCommitSha || '').trim();
+  const webcomponentsCommitSha = String(stagingDeployment?.webcomponentsCommitSha || '').trim();
+  const releaseId = String(stagingDeployment?.releaseId || '').trim();
+  const pluginVersion = String(stagingDeployment?.pluginVersion || '').trim();
+
+  if (!sourceCommitSha || !webcomponentsCommitSha || !releaseId || !pluginVersion) {
+    return jsonError(c, 409, 'staging_candidate_unavailable', 'no complete prepared staging candidate is recorded');
+  }
+
+  try {
+    assertStagingInputs(STAGING_WORKDIR, stagingDeployment);
+    const livePluginVersion = await readStagingPluginVersion();
+    if (livePluginVersion !== pluginVersion) {
+      return jsonError(c, 409, 'staging_plugin_version_changed', `staging plugin version changed (prepared ${pluginVersion}, live ${livePluginVersion})`);
+    }
+
+    for (const [label, url] of [['CMS', STAGING_HEALTH_URL], ['frontend', STAGING_FRONTEND_HEALTH_URL]]) {
+      if (!url) {
+        return jsonError(c, 503, 'staging_health_url_missing', `staging ${label} health URL is required`);
+      }
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (!response.ok) {
+        return jsonError(c, 409, 'staging_unhealthy', `staging ${label} health probe returned HTTP ${response.status}`);
+      }
+    }
+
+    const latestStagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
+    if (latestStagingDeployment?.sourceCommitSha !== sourceCommitSha
+      || latestStagingDeployment?.webcomponentsCommitSha !== webcomponentsCommitSha
+      || latestStagingDeployment?.releaseId !== releaseId
+      || latestStagingDeployment?.pluginVersion !== pluginVersion) {
+      return jsonError(c, 409, 'staging_changed_during_verification', 'staging candidate changed during verification; retry after cutover is stable');
+    }
+
+    markStagingDeploymentVerified(releaseId, sourceCommitSha, webcomponentsCommitSha, pluginVersion);
+    return jsonOk(c, 200, {
+      status: 'verified',
+      source_commit_sha: sourceCommitSha,
+      webcomponents_commit_sha: webcomponentsCommitSha,
+      plugin_version: pluginVersion,
+      release_id: releaseId,
+    });
+  } catch (error) {
+    return jsonError(c, 409, 'staging_verification_failed', error instanceof Error ? error.message : String(error));
+  }
+);
+
+app.post('/dev-tools/verify-staging', async (c) => {
+  const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
+  const sourceCommitSha = String(stagingDeployment?.sourceCommitSha || '').trim();
+  const webcomponentsCommitSha = String(stagingDeployment?.webcomponentsCommitSha || '').trim();
+  const releaseId = String(stagingDeployment?.releaseId || '').trim();
+  const pluginVersion = String(stagingDeployment?.pluginVersion || '').trim();
+
+  if (!sourceCommitSha || !webcomponentsCommitSha || !releaseId || !pluginVersion) {
+    return jsonError(c, 409, 'staging_candidate_unavailable', 'no complete prepared staging candidate is recorded');
+  }
+
+  try {
+    assertStagingInputs(STAGING_WORKDIR, stagingDeployment);
+    const livePluginVersion = await readStagingPluginVersion();
+    if (livePluginVersion !== pluginVersion) {
+      return jsonError(c, 409, 'staging_plugin_version_changed', `staging plugin version changed (prepared ${pluginVersion}, live ${livePluginVersion})`);
+    }
+
+    for (const [label, url] of [['CMS', STAGING_HEALTH_URL], ['frontend', STAGING_FRONTEND_HEALTH_URL]]) {
+      if (!url) {
+        return jsonError(c, 503, 'staging_health_url_missing', `staging ${label} health URL is required`);
+      }
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (!response.ok) {
+        return jsonError(c, 409, 'staging_unhealthy', `staging ${label} health probe returned HTTP ${response.status}`);
+      }
+    }
+
+    const latestStagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
+    if (latestStagingDeployment?.sourceCommitSha !== sourceCommitSha
+      || latestStagingDeployment?.webcomponentsCommitSha !== webcomponentsCommitSha
+      || latestStagingDeployment?.releaseId !== releaseId
+      || latestStagingDeployment?.pluginVersion !== pluginVersion) {
+      return jsonError(c, 409, 'staging_changed_during_verification', 'staging candidate changed during verification; retry after cutover is stable');
+    }
+
+    markStagingDeploymentVerified(releaseId, sourceCommitSha, webcomponentsCommitSha, pluginVersion);
+    return jsonOk(c, 200, {
+      status: 'verified',
+      source_commit_sha: sourceCommitSha,
+      webcomponents_commit_sha: webcomponentsCommitSha,
+      plugin_version: pluginVersion,
+      release_id: releaseId,
+    });
+  } catch (error) {
+    return jsonError(c, 409, 'staging_verification_failed', error instanceof Error ? error.message : String(error));
+  }
+});
+
 app.get('/status', (c) => jsonOk(c, 200, getRuntimeState()));
 
 app.post('/trigger', async (c) => {
@@ -1001,7 +1142,7 @@ app.post('/promote-staging', async (c) => {
   if (!verifiedAt) {
     return jsonError(c, 409, 'staging_not_verified', 'staging candidate has not been activated and verified');
   }
-  
+
 
   const healthChecks = [
     ['CMS', STAGING_HEALTH_URL],
