@@ -118,7 +118,7 @@ const TARGET_HOSTS = {
   preview: (process.env.PREVIEW_HOST || '').replace(/\/$/, ''),
 };
 const SMOKE_HTTP_TIMEOUT_MS = Number(process.env.ORCHESTRATOR_SMOKE_HTTP_TIMEOUT_MS || 10000);
-const MEDIA_SYNC_TARGETS = ['dev', 'staging', 'production'];
+const MEDIA_SYNC_TARGETS = ['staging', 'production'];
 
 assertRequiredEnvVars(REQUIRED_ENV);
 
