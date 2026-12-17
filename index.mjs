@@ -573,9 +573,9 @@ async function deployReleaseArtifact(target, deployBuildPath, archivePath, sourc
 
   const restoredPath = await restoreArchiveToTarget(target, resolvedArchivePath, deployBuildPath, (extractedRoot) => {
     if (!scanForLeaks) return;
-    const leaks = findEnvHostLeaks(path.join(extractedRoot, 'client'));
+    const leaks = findEnvHostLeaks(path.join(extractedRoot, 'client'), target);
     if (leaks.length > 0) {
-      throw new Error(`dev hosts found in release ${releaseId}; live site not changed: ${leaks.slice(0, 5).join('; ')}`);
+      throw new Error(`other-environment hosts found in release ${releaseId}; live site not changed: ${leaks.slice(0, 5).join('; ')}`);
     }
     const uploadLeaks = findUploadHostLeaks(extractedRoot);
     if (uploadLeaks.length > 0) {
@@ -631,6 +631,20 @@ if (!Object.values(TARGETS).some(Boolean)) {
 }
 
 const { DOMAIN_WP_STAGING } = process.env;
+const LEAK_FILE_EXT = new Set(['.html', '.js', '.mjs', '.json', '.css', '.xml', '.txt']);
+
+// Hosts of the environments that are not the deploy target must not appear in public output.
+// The dev environment was removed, so staging/production/preview now guard each other.
+const ALL_ENV_HOSTS = [
+  (process.env.STAGING_FRONTEND_URL || '').replace(/\/$/, ''),
+  (process.env.PRODUCTION_FRONTEND_URL || '').replace(/\/$/, ''),
+  (process.env.PREVIEW_FRONTEND_URL || '').replace(/\/$/, ''),
+].filter(Boolean);
+
+function otherEnvHostsForTarget(target) {
+  const targetHost = TARGET_HOSTS[target] || '';
+  return ALL_ENV_HOSTS.filter((host) => host && host !== targetHost);
+}
 
 // Returns "file: match" for each text file under root that matches the pattern
 function scanFilesForPattern(root, pattern) {
@@ -651,11 +665,12 @@ function scanFilesForPattern(root, pattern) {
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function findEnvHostLeaks(root) {
-  if (OTHER_ENV_HOSTS.length === 0) {
+function findEnvHostLeaks(root, target) {
+  const otherHosts = otherEnvHostsForTarget(target);
+  if (otherHosts.length === 0) {
     return [];
   }
-  const hosts = OTHER_ENV_HOSTS.map(escapeRegex).join('|');
+  const hosts = otherHosts.map(escapeRegex).join('|');
   return scanFilesForPattern(root, new RegExp(`(?<![A-Za-z0-9-])(?:${hosts})(?![A-Za-z0-9-])`));
 }
 
@@ -686,8 +701,8 @@ async function runSmokeChecks(target, deployPath, scanForLeaks = false) {
   check('client_build_exists', 'required', clientNonEmpty,
     clientNonEmpty ? 'client/ present' : clientExists ? 'client/ empty' : `client/ missing at ${clientPath}`);
 
-  // No other-environment hosts (dev) may be baked into public output
-  const leaks = scanForLeaks ? findEnvHostLeaks(clientPath) : [];
+  // No other-environment hosts may be baked into public output
+  const leaks = scanForLeaks ? findEnvHostLeaks(clientPath, target) : [];
   check('no_env_host_leaks', 'required', leaks.length === 0,
     leaks.length === 0 ? 'no dev hosts in client/' : `dev hosts found: ${leaks.slice(0, 5).join('; ')}${leaks.length > 5 ? ` (+${leaks.length - 5} more)` : ''}`);
 
@@ -953,8 +968,6 @@ app.use('*', async (c, next) => {
   await next();
 });
 
----
-// Add after line 957 (the * auth middleware block ends)
 app.post('/dev-tools/push-to-staging', async (c) => {
   const parsed = await parseBody(c, TriggerBodySchema);
   if (!parsed.ok) return parsed.response;
@@ -996,55 +1009,6 @@ app.post('/dev-tools/push-to-staging', async (c) => {
 });
 
 app.post('/dev-tools/status', async (c) => jsonOk(c, 200, getRuntimeState()));
-
-app.post('/dev-tools/verify-staging', async (c) => {
-  const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
-  const sourceCommitSha = String(stagingDeployment?.sourceCommitSha || '').trim();
-  const webcomponentsCommitSha = String(stagingDeployment?.webcomponentsCommitSha || '').trim();
-  const releaseId = String(stagingDeployment?.releaseId || '').trim();
-  const pluginVersion = String(stagingDeployment?.pluginVersion || '').trim();
-
-  if (!sourceCommitSha || !webcomponentsCommitSha || !releaseId || !pluginVersion) {
-    return jsonError(c, 409, 'staging_candidate_unavailable', 'no complete prepared staging candidate is recorded');
-  }
-
-  try {
-    assertStagingInputs(STAGING_WORKDIR, stagingDeployment);
-    const livePluginVersion = await readStagingPluginVersion();
-    if (livePluginVersion !== pluginVersion) {
-      return jsonError(c, 409, 'staging_plugin_version_changed', `staging plugin version changed (prepared ${pluginVersion}, live ${livePluginVersion})`);
-    }
-
-    for (const [label, url] of [['CMS', STAGING_HEALTH_URL], ['frontend', STAGING_FRONTEND_HEALTH_URL]]) {
-      if (!url) {
-        return jsonError(c, 503, 'staging_health_url_missing', `staging ${label} health URL is required`);
-      }
-      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-      if (!response.ok) {
-        return jsonError(c, 409, 'staging_unhealthy', `staging ${label} health probe returned HTTP ${response.status}`);
-      }
-    }
-
-    const latestStagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
-    if (latestStagingDeployment?.sourceCommitSha !== sourceCommitSha
-      || latestStagingDeployment?.webcomponentsCommitSha !== webcomponentsCommitSha
-      || latestStagingDeployment?.releaseId !== releaseId
-      || latestStagingDeployment?.pluginVersion !== pluginVersion) {
-      return jsonError(c, 409, 'staging_changed_during_verification', 'staging candidate changed during verification; retry after cutover is stable');
-    }
-
-    markStagingDeploymentVerified(releaseId, sourceCommitSha, webcomponentsCommitSha, pluginVersion);
-    return jsonOk(c, 200, {
-      status: 'verified',
-      source_commit_sha: sourceCommitSha,
-      webcomponents_commit_sha: webcomponentsCommitSha,
-      plugin_version: pluginVersion,
-      release_id: releaseId,
-    });
-  } catch (error) {
-    return jsonError(c, 409, 'staging_verification_failed', error instanceof Error ? error.message : String(error));
-  }
-);
 
 app.post('/dev-tools/verify-staging', async (c) => {
   const stagingDeployment = getTargetEnvStatus('staging').stagingDeployment;
