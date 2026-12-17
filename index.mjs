@@ -631,8 +631,6 @@ if (!Object.values(TARGETS).some(Boolean)) {
 }
 
 const { DOMAIN_WP_STAGING } = process.env;
-// Hosts of other environments must not appear in public output.
-docker compose -f compose.yml restart deploy-orchestratorconst LEAK_FILE_EXT = new Set(['.html', '.js', '.mjs', '.json', '.css', '.xml', '.txt']);
 
 // Returns "file: match" for each text file under root that matches the pattern
 function scanFilesForPattern(root, pattern) {
